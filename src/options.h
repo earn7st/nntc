@@ -80,6 +80,7 @@ struct Options
                                           //   for this, and the refusal comes before anything is written
 
     int c0 = 2;                           // --c0 N: level-0 channels, 1..4
+    int astc_block = 6;
     std::string l0 = "bc8";               // --l0 bc8|palette: how level 0 is solved and what its texel means.
                                           //   bc8      the DEFAULT: a CONTINUOUS 8-bit plane on a per-channel lo/hi
                                           //            grid, solved by the same sparse least squares level 1 is solved

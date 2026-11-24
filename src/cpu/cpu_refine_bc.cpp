@@ -49,6 +49,8 @@
 // texel's own three outputs from its block's bytes, which it only reads.
 
 #include "cpu/cpu_refine_bc.h"
+#include "cpu/block_objective.h"
+#include "cpu/astc_refine.h"
 
 #include "cpu/cpu_backend.h"
 #include "cpu/cpu_model.h"
@@ -144,88 +146,7 @@ double bc_refine_block(const double* stencil, const double* grad, const float* p
     int s_ep[2 * MAX_CHANNELS];
     unsigned char s_sel[16 * MAX_CHANNELS];
 
-    for (int i = 0; i < n * n; i++)
-        a2[i] = 0.0;
-    for (int i = 0; i < n; i++)
-    {
-        a1[i] = 0.0;
-        dv[i] = 0.0;
-        uv[i] = 0.0;
-    }
-
-    // ---- the block's quadratic, texel by texel (the device's thread per texel). A texel outside the plane keeps the
-    // zero rows it was given, so its selector never moves. Every entry of a2 receives at most one addition, onto its
-    // zero - the negative of a slot offset is never itself a slot offset, bar the diagonal - so the order the texels
-    // are walked in cannot show in it.
-    const size_t bstride = (size_t)(STENCIL_BLOCKS * c0 * c0);
-    for (int tid = 0; tid < 16; tid++)
-    {
-        const int px = gx * 4 + (tid & 3), py = gy * 4 + (tid >> 2);
-        if (!(px < w0 && py < h0))
-            continue;
-        const size_t ti = (size_t)py * w0 + px;
-        const double* own = stencil + ti * bstride;
-        double acc[MAX_CHANNELS];
-        for (int i = 0; i < c0; i++)
-            acc[i] = grad[ti * (size_t)c0 + (size_t)i];
-        for (int slot = 0; slot < STENCIL_BLOCKS; slot++)
-        {
-            int dx, dy;
-            stencil_offset(slot, dx, dy);
-            const int fx = px + dx, fy = py + dy;
-            if (fx >= 0 && fx < w0 && fy >= 0 && fy < h0)
-            {
-                const double* blk = own + (size_t)slot * c0 * c0;
-                const int lx = fx - gx * 4, ly = fy - gy * 4;
-                if (lx >= 0 && lx < 4 && ly >= 0 && ly < 4)
-                {
-                    // Inside the block: the pair belongs to A2, and its transpose with it.
-                    const int ft = ly * 4 + lx;
-                    for (int i = 0; i < c0; i++)
-                        for (int j = 0; j < c0; j++)
-                        {
-                            a2[(size_t)(tid * c0 + i) * n + (ft * c0 + j)] += blk[i * c0 + j];
-                            if (slot != 0)
-                                a2[(size_t)(ft * c0 + j) * n + (tid * c0 + i)] += blk[i * c0 + j];
-                        }
-                }
-                else
-                {
-                    const double* xn = delta + ((size_t)fy * w0 + fx) * (size_t)c0;
-                    for (int i = 0; i < c0; i++)
-                        for (int j = 0; j < c0; j++)
-                            acc[i] += blk[i * c0 + j] * xn[j];
-                }
-            }
-            if (slot == 0)
-                continue;
-            // The four directions the texel does not own, read as the transpose of the neighbour's block. A neighbour
-            // inside the block is skipped: that pair is the neighbour's own forward one and is already in A2.
-            const int ax = px - dx, ay = py - dy;
-            const int lx = ax - gx * 4, ly = ay - gy * 4;
-            if (ax < 0 || ax >= w0 || ay < 0 || ay >= h0 || (lx >= 0 && lx < 4 && ly >= 0 && ly < 4))
-                continue;
-            const size_t nt = (size_t)ay * w0 + ax;
-            const double* blk = stencil + nt * bstride + (size_t)slot * c0 * c0;
-            const double* xn = delta + nt * (size_t)c0;
-            for (int i = 0; i < c0; i++)
-                for (int j = 0; j < c0; j++)
-                    acc[i] += blk[j * c0 + i] * xn[j];
-        }
-        for (int i = 0; i < c0; i++)
-        {
-            a1[tid * c0 + i] = acc[i];
-            dv[tid * c0 + i] = (double)v0[ti * (size_t)c0 + (size_t)i] - (double)prev[ti * (size_t)c0 + (size_t)i];
-        }
-    }
-
-    for (int r = 0; r < n; r++)
-    {
-        double s = 0.0;
-        for (int j = 0; j < n; j++)
-            s += a2[(size_t)r * n + j] * dv[j];
-        uv[r] = s;
-    }
+    assemble_block_objective(4, stencil, grad, prev, w0, h0, c0, gx, gy, delta, v0, a2, a1, dv, uv);
     const size_t gi = (size_t)gy * bx + gx;
     for (int c = 0; c < c0; c++)
     {
@@ -454,6 +375,9 @@ void bc_refine_colour(CpuModel* d, const Model& m, int plane, int colour, double
 // holds are kept and only re-assembled against.
 double bc_pack_prepare(CpuModel* d, Model& m, int k, bool seed, double& pack_psnr, size_t& pack_texels)
 {
+#ifdef NNTC_ASTC
+    if (m.astc_block) return astc_prepare(d, m, k, seed, pack_psnr, pack_texels);
+#endif
     double ms = assemble_level0_for_refine(d, m, k);
     const size_t np = m.planes.size();
     if (seed)
@@ -500,6 +424,9 @@ double bc_pack_prepare(CpuModel* d, Model& m, int k, bool seed, double& pack_psn
 double bc_refine(CpuModel* d, Model& m, int passes, std::vector<BcRefineReport>& rep, double& pack_psnr,
                  size_t& pack_texels)
 {
+#ifdef NNTC_ASTC
+    if (m.astc_block) return astc_refine(d, m, passes, rep, pack_psnr, pack_texels);
+#endif
     rep.clear();
     if (passes <= 0)
         return 0.0;

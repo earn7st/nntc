@@ -282,6 +282,7 @@ static void usage()
     printf("  --mip-filter F[,F]  per-texture source-chain filter, one per texture or none (default default)\n");
     printf("                    default (the iterated 2x2 box), box, mitchell, catmullrom\n");
     printf("  --c0 N            level-0 channels, 1..4 (full resolution, the selector)   (default 2)\n");
+    printf("  --l0 astc         CPU ASTC LDR latent0; --astc-block 4|6|8 (default 6)\n");
     printf("  --l0 bc8|palette  bc8 solves level 0 as a continuous 8-bit plane, BC4 / BC5- (default bc8)\n");
     printf("                    encodes it and refines the pack block by block against the\n");
     printf("                    decoder's own error; palette is the 1-4 bit index instead\n");
@@ -547,6 +548,10 @@ static bool parse_options(int argc, char** argv, Options& o)
             if (!need_value(i + 1, argc, "--l0"))
                 return false;
             o.l0 = argv[++i];
+        }
+        else if (a == "--astc-block")
+        {
+            if (!value_int(i, argc, argv, "--astc-block", o.astc_block)) return false;
         }
         else if (a == "--bc-refine")
         {
@@ -1297,9 +1302,23 @@ static bool validate_options(Options& o)
         fprintf(stderr, "ERROR: --bc0 %d must be 0 or 1\n", o.bc0);
         return false;
     }
-    if (o.l0 != "palette" && o.l0 != "bc8")
+    if (o.l0 == "astc")
     {
-        fprintf(stderr, "ERROR: --l0 '%s' must be bc8 or palette\n", o.l0.c_str());
+#ifndef NNTC_ASTC
+        fprintf(stderr, "ERROR: configure NNTC_ASTC_SOURCE to enable ASTC\n");
+        return false;
+#endif
+        if ((o.backend != "auto" && o.backend != "cpu") ||
+            (o.astc_block != 4 && o.astc_block != 6 && o.astc_block != 8))
+        {
+            fprintf(stderr, "ERROR: ASTC requires CPU and a 4, 6 or 8 texel block side\n");
+            return false;
+        }
+        o.backend = "cpu";
+    }
+    if (o.l0 != "palette" && o.l0 != "astc" && o.l0 != "bc8")
+    {
+        fprintf(stderr, "ERROR: --l0 '%s' must be bc8, astc or palette\n", o.l0.c_str());
         return false;
     }
     if (o.bc_refine < 0 || o.bc_refine_after < 0 || o.bc_outer < 0)
@@ -1309,7 +1328,7 @@ static bool validate_options(Options& o)
     }
     // The three pack flags belong to the BC pack, which only --l0 bc8 makes; naming one in the palette mode is refused
     // rather than ignored, for the same reason --bits0 is refused under bc8.
-    if (o.l0 != "bc8" && (o.bc_refine_given || o.bc_refine_after_given || o.bc_outer_given))
+    if (o.l0 == "palette" && (o.bc_refine_given || o.bc_refine_after_given || o.bc_outer_given))
     {
         fprintf(stderr, "ERROR: --bc-refine, --bc-refine-after and --bc-outer belong to --l0 bc8, whose pack they "
                         "refine; under --l0 palette the pack is lossless at 1-3 bits and a fixed nearest-palette "
@@ -1318,7 +1337,7 @@ static bool validate_options(Options& o)
     }
     // --l0 bc8 fixes two of the other flags rather than quietly overriding them, because a run whose --bits0 was
     // ignored and a run whose --bc0 0 was ignored would both look like results.
-    if (o.l0 == "bc8")
+    if (o.l0 != "palette")
     {
         if (o.bits0_given)
         {
@@ -1345,7 +1364,7 @@ static bool validate_options(Options& o)
         fprintf(stderr, "ERROR: --bits0 gives %zu values for %d level-0 channels\n", o.bits0.size(), o.c0);
         return false;
     }
-    if (o.l0 != "bc8")
+    if (o.l0 == "palette")
         for (int b : o.bits0)
             if (b < 1 || b > 4)
             {
@@ -1622,8 +1641,12 @@ static void print_banner(const Options& o, const Model& m, const DeviceInfo& inf
     printf("  level 0: %d channel%s, bits", m.c0, m.c0 == 1 ? "" : "s");
     for (int c = 0; c < m.c0; c++)
         printf(" %d", m.bits0[c]);
-    printf(m.l0_bc8 ? ", a continuous plane on a per-channel grid (--l0 bc8)\n" : ", palette on [-1,1]\n");
-    if (m.l0_bc8)
+    if (m.astc_block) printf(", a continuous plane on a per-channel grid (--l0 astc)\n");
+    else printf(m.l0_bc8 ? ", a continuous plane on a per-channel grid (--l0 bc8)\n" : ", palette on [-1,1]\n");
+    if (m.astc_block)
+        printf("           one linear ASTC %dx%d texture, %d refinement passes and up to %d outer repacks\n",
+               m.astc_block, m.astc_block, o.bc_refine, o.bc_outer);
+    else if (m.l0_bc8)
     {
         printf("           written as %s, the standard k / 7 palette\n",
                level0_files_text(m.c0));
@@ -1900,7 +1923,8 @@ static int encode(int argc, char** argv)
     // (model.h, level0_value): the standard BC palette k / (2^b - 1) when level 0 is block-compressed, the replicated
     // byte over 255 when it is an uncompressed UNORM8 plane. The solver fits what the consumer's sampler returns.
     m.bc0 = o.bc0 != 0;
-    m.l0_bc8 = o.l0 == "bc8";
+    m.l0_bc8 = o.l0 != "palette";
+    m.astc_block = o.l0 == "astc" ? o.astc_block : 0;
     // The residual seed needs a full-resolution residual buffer on the device, and it is allocated only when the init
     // asks for it: at four textures over a 2048 x 1024 base it is a hundred megabytes.
     m.init0_residual = o.init0 == "residual" || o.init0 == "texture";
@@ -2512,18 +2536,16 @@ static int encode(int argc, char** argv)
         // these lines comes back in the report's `level 0 pack` block; --quiet drops them all.
         if (!o.quiet)
         {
-            printf("\nlevel 0 packed: BC4 / BC5 over %zu channel-texels of the chain, packing psnr %.2f dB against "
-                   "the continuous plane\n", pack_texels, pack_psnr_seed);
+            printf("\nlevel 0 packed: %s over %zu channel-texels of the chain, packing psnr %.2f dB against "
+                   "the continuous plane\n", m.astc_block ? "ASTC" : "BC4 / BC5", pack_texels, pack_psnr_seed);
             printf("                E %.9e psnr %.2f before the pack, E %.9e psnr %.2f after it, E %.9e psnr %.2f "
                    "after the refit\n", e_prepack, psnr_prepack, e_packed, psnr_packed, e_refit, psnr_refit);
             printf("                (the refit is one block (b) on level 1's grid and one block (a), both against the "
                    "packed plane; everything reported below is of that plane)\n");
             if (!refine_passes.empty())
             {
-                printf("level 0 refine: %d pass%s of analysis by synthesis over the 4x4 blocks (the endpoints by "
-                       "least squares on\n", (int)refine_passes.size(), refine_passes.size() == 1 ? "" : "es");
-                printf("                the decoder's error, the selectors by exact argmin, a candidate taken only on "
-                       "a strict decrease)\n");
+                printf("level 0 refine: %zu passes on %dx%d blocks, accepting strict decreases in decoder error\n",
+                       refine_passes.size(), m.astc_block ? m.astc_block : 4, m.astc_block ? m.astc_block : 4);
                 for (const BcRefineReport& r : refine_passes)
                     printf("                pass %d: %lld of %lld blocks improved, the blocks' own E fell by %.6e, "
                            "%.1f ms\n", r.pass, r.improved, r.blocks, -r.delta_e, r.ms);
@@ -2573,12 +2595,13 @@ static int encode(int argc, char** argv)
                 be::level1_download_indices(d, m, (int)i, keep_dev_k1[i]);
             }
             const std::vector<std::vector<uint8_t>> keep_k0 = m.k0, keep_k1 = m.k1;
+            const auto keep_astc = m.astc_blocks;
             const std::vector<std::vector<std::vector<uint8_t>>> keep_blocks = m.bc0_blocks;
             // The refinement's own device state beside the model's blocks: a later refinement continues from the
             // endpoints and selectors the device holds, not from the .dds bytes, so the two are saved and put back
             // together and a rejected pass leaves nothing of itself anywhere.
             std::vector<std::vector<uint8_t>> keep_bc_ep, keep_bc_sel;
-            be::bc_state_save(d, m, keep_bc_ep, keep_bc_sel);
+            if (!m.astc_block) be::bc_state_save(d, m, keep_bc_ep, keep_bc_sel);
             const Decoder keep_dec = m.dec;
             const std::vector<float> keep_lo0 = m.lo0, keep_hi0 = m.hi0, keep_lo1 = m.lo1, keep_hi1 = m.hi1;
             const double keep_pack_psnr = pack_psnr;
@@ -2650,8 +2673,9 @@ static int encode(int argc, char** argv)
             }
             m.k0 = keep_k0;
             m.k1 = keep_k1;
+            m.astc_blocks = keep_astc;
             m.bc0_blocks = keep_blocks;
-            be::bc_state_restore(d, m, keep_bc_ep, keep_bc_sel);
+            if (!m.astc_block) be::bc_state_restore(d, m, keep_bc_ep, keep_bc_sel);
             m.dec = keep_dec;
             m.lo0 = keep_lo0;
             m.hi0 = keep_hi0;
@@ -3068,8 +3092,8 @@ static int encode(int argc, char** argv)
                    "plane: the last pass moved %lld stored values,\n", lr0[0].moved);
             printf("               lambda %.6e  diag H min %.6e max %.6e, assembly %.3f ms  sweeps %.3f ms\n",
                    lr0[0].lambda, lr0[0].min_diag, lr0[0].max_diag, lr0[0].ms_assemble, lr0[0].ms_sweeps);
-            printf("  level 0 pack BC4 / BC5 after the last round over %zu channel-texels, packing psnr %.2f dB "
-                   "(the seed pack's own %.2f)\n", pack_texels, pack_psnr, pack_psnr_seed);
+            printf("  level 0 pack %s after the last round over %zu channel-texels, packing psnr %.2f dB "
+                   "(the seed pack's own %.2f)\n", m.astc_block ? "ASTC" : "BC4 / BC5", pack_texels, pack_psnr, pack_psnr_seed);
             printf("               E %.9e -> %.9e -> %.9e -> %.9e and psnr %.2f -> %.2f -> %.2f -> %.2f over "
                    "(continuous, seed pack,\n",
                    e_prepack, e_packed, e_refined, e_refit, psnr_prepack, psnr_packed, psnr_refined, psnr_refit);

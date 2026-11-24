@@ -552,3 +552,17 @@ the method, [`docs/MATHEMATICS.md`](docs/MATHEMATICS.md) the notes for whoever c
 | `viewer/bcdec.h` | MIT / Unlicense dual, [iOrange](https://github.com/iOrange/bcdec) |
 | `src/stb_image.h`, `src/stb_image_write.h`, `src/stb_image_resize2.h` | public domain / MIT dual, [Sean Barrett](https://github.com/nothings/stb) |
 | `examples/PavingStones141_1K-PNG_*.png`, `examples/m1.png` .. `examples/m4.png`, `examples/npot360x200.png` | CC0, the PavingStones141 and another material from [ambientCG](https://ambientcg.com); `npot360x200.png` is a 360 x 200 crop of `PavingStones141_1K-PNG_Color.png` |
+
+### ASTC latent0 on the CPU
+
+Configure with `-DNNTC_ASTC_SOURCE=/path/to/ASTC_ARM/Source` using the Arm astcenc source tree shipped with Tuanjie. The implementation uses its symbolic-block API. The source directory must contain `astcenc_internal.h`. Build the usual `nntc_encode` target.
+
+```sh
+nntc_encode input.png -o output --l0 astc --astc-block 6 --bc-refine 2 --bc-outer 0
+```
+
+The encoder writes a single linear ASTC KTX1 texture containing all latent0 channels and mip levels, a DDS for latent1, and an `nntc-astc-1` descriptor. Block sizes are 4×4, 6×6 (default), and 8×8. The RGBA lanes carry the first C0 latent components in order. Use the per-channel ranges from the descriptor after sampling.
+
+The CPU path seeds each mip with astcenc and refines the endpoints and weight grid at the seed's block mode and partitioning. It preserves constant blocks. It scores candidates using the same block quadratic as BC, with the U8 linear decode used by the Unity experiment preview. The existing `--bc-refine`, `--bc-refine-after`, and `--bc-outer` options control the passes. Use zero outer passes to isolate initial refinement. The log reports the seed and refined objective before refitting latent1 and the decoder. Additional ASTC compression of latent1 in Unity happens after this measurement.
+
+Run `python tests/astc_check.py /path/to/nntc_encode` to check block layout, seed and refined error, and reproducibility across CPU worker counts.

@@ -487,7 +487,7 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
     // block-compressed one's mean lo + k / (2^bits - 1) * (hi - lo). Each file publishes the palette it decodes to.
     std::vector<std::vector<float>> pal0;
     build_level0_palette(m.bits0, m.c0, bc0, pal0);
-    std::string js = "{\n  \"format\": \"nntc-dds-1\",\n";
+    std::string js = bc0 && m.astc_block ? "{\n  \"format\": \"nntc-astc-1\",\n" : "{\n  \"format\": \"nntc-dds-1\",\n";
     js += "  \"source\": { \"width\": " + std::to_string(m.source_width) + ", \"height\": " +
           std::to_string(m.source_height);
     if (m.padded)
@@ -575,7 +575,36 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
         std::string format_name, files_js, texel_js;
         int dxgi = 0, stored_out = 0;
 
-        if (compress)
+        const bool astc = compress && m.astc_block;
+        if (astc)
+        {
+            // KTX1 stores all mip levels of one linear ASTC texture in one file.
+            const int side = m.astc_block;
+            const uint32_t internal = side == 4 ? 0x93B0 : side == 6 ? 0x93B4 : 0x93B7;
+            const uint8_t magic[] = {0xAB,0x4B,0x54,0x58,0x20,0x31,0x31,0xBB,0x0D,0x0A,0x1A,0x0A};
+            std::vector<uint8_t> data(magic, magic + sizeof(magic));
+            auto put32 = [&](uint32_t value) {
+                for (unsigned shift = 0; shift < 32; shift += 8) data.push_back(uint8_t(value >> shift));
+            };
+            for (uint32_t field : {0x04030201u, 0u, 1u, 0u, internal, 0x1908u, uint32_t(bw),
+                                   uint32_t(bh), 0u, 0u, 1u, uint32_t(nplanes), 0u}) put32(field);
+            for (const auto& blocks : m.astc_blocks)
+            {
+                put32(uint32_t(blocks.size()));
+                data.insert(data.end(), blocks.begin(), blocks.end());
+            }
+            const std::string file = prefix + "_lat0.ktx";
+            FILE* fp = image_fopen_utf8(file, "wb");
+            if (!fp) return false;
+            const bool ok = fwrite(data.data(), 1, data.size(), fp) == data.size();
+            if (fclose(fp) != 0 || !ok) return false;
+            sizes[0] = data.size();
+            stored_out = 4;
+            format_name = "ASTC_" + std::to_string(side) + "x" + std::to_string(side) + "_UNORM";
+            files_js = "\"" + basename_of(file) + "\"";
+            texel_js = "Linear ASTC LDR. Sample the first channels_used components.";
+        }
+        else if (compress)
         {
             // One BC4 for a single channel, one BC5 for two, BC5 + BC4 for three and two BC5s for four (bc_pack.h).
             // bits_of[] is indexed by the absolute channel; every file holds channels the layout uses and nothing
@@ -705,14 +734,15 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
 
         // One file is named by "file" and two by "files"; a consumer that reads only "file" therefore cannot silently
         // decode half of a two-file level 0.
-        const bool two_files = compress && m.c0 >= 3;
+        const bool two_files = compress && !astc && m.c0 >= 3;
         js += "    {\n      " + std::string(two_files ? "\"files\": [" + files_js + "]" : "\"file\": " + files_js) +
               ", \"level\": " + std::to_string(l) + ", \"width\": " + std::to_string(bw) + ", \"height\": " +
               std::to_string(bh) + ",\n";
         js += "      \"dxgi_format\": \"" + format_name + "\", \"dxgi_format_id\": " + std::to_string(dxgi) +
               ", \"channels_used\": " + std::to_string(channels) + ", \"channels_stored\": " +
               std::to_string(stored_out) + ",\n";
-        if (compress)
+        if (astc) js += "      \"astc_block_size\": " + std::to_string(m.astc_block) + ",\n";
+        if (compress && !astc)
             js += "      \"bc_palette\": \"standard\",\n";
         js += "      \"bits_per_channel\": [";
         for (int c = 0; c < channels; c++)
@@ -720,7 +750,12 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
         js += "],\n      \"mip_count\": " + std::to_string(nplanes) + ", \"mip_sizes\": " + sizes_js + ",\n";
         js += "      \"texel\": \"" + texel_js + "\",\n";
         js += "      \"dequantise\": {";
-        if (l == 0 && m.l0_bc8)
+        if (astc)
+        {
+            js += " \"kind\": \"range\", \"lo\": " + json_floats(m.lo0.data(), channels) +
+                  ", \"hi\": " + json_floats(m.hi0.data(), channels) + ", \"levels\": 255 }\n";
+        }
+        else if (l == 0 && m.l0_bc8)
         {
             // --l0 bc8: level 0 carries no palette at all. It is a continuous plane at 8 bits on a per-channel range,
             // exactly as level 1 is, and the rule is the same one on the byte the sampler returns - which is the
