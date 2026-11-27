@@ -8,10 +8,10 @@ import subprocess
 import tempfile
 
 
-def encode(executable, directory, side, channels, passes, workers):
+def encode(executable, directory, side, channels, passes, workers, backend="cpu"):
     result = subprocess.run([
         executable, str(Path(__file__).with_name("tiny.png").resolve()), "-o", str(directory),
-        "--l0", "astc", "--astc-block", str(side), "--c0", str(channels),
+        "--backend", backend, "--l0", "astc", "--astc-block", str(side), "--c0", str(channels),
         "--bc-refine", str(passes), "--bc-refine-after", "0", "--bc-outer", "0",
         "--mips", "1", "-j", str(workers),
     ], capture_output=True, text=True, check=True)
@@ -39,6 +39,7 @@ def encode(executable, directory, side, channels, passes, workers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("encoder", type=Path)
+    parser.add_argument("--cuda", action="store_true")
     args = parser.parse_args()
     exe = str(args.encoder.resolve())
     with tempfile.TemporaryDirectory() as temp:
@@ -49,6 +50,14 @@ def main():
             baseline, refined, blocks = encode(exe, directory, side, channels, 2, 1)
             assert baseline == initial and refined < initial and blocks != seed
             assert encode(exe, directory, side, channels, 2, 4) == (baseline, refined, blocks)
+            if args.cuda:
+                gpu_base, gpu_refined, gpu_blocks = encode(exe, directory, side, channels, 2, 1, "cuda")
+                assert gpu_refined < gpu_base
+                # CPU and CUDA solve and reduce in different orders. On this fixture
+                # the seed and solution objectives should nevertheless agree closely.
+                assert abs(gpu_base - baseline) < baseline * 1e-4
+                assert abs(gpu_refined - refined) < refined * 1e-4
+                assert encode(exe, directory, side, channels, 2, 1, "cuda")[2] == gpu_blocks
             print(f"ASTC {side}x{side}, C0={channels}: E {initial:.9g} -> {refined:.9g}")
 
 

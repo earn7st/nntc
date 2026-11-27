@@ -11,6 +11,7 @@
 #include "cuda_backend.h"
 
 #include "model.h"
+#include "astc_cuda.h"
 
 namespace nntc_cuda
 {
@@ -144,11 +145,17 @@ void objective_check_host(DeviceModel* d, const Model& m, int k, const std::vect
 }
 double bc_pack_prepare(DeviceModel* d, Model& m, int k, bool seed, double& pack_psnr, size_t& pack_texels)
 {
+#ifdef NNTC_ASTC
+    if (m.astc_block) return astc_cuda_prepare(d,m,k,seed,pack_psnr,pack_texels);
+#endif
     return ::bc_pack_prepare(d, m, k, seed, pack_psnr, pack_texels);
 }
 double bc_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefineReport>& rep, double& pack_psnr,
                  size_t& pack_texels)
 {
+#ifdef NNTC_ASTC
+    if (m.astc_block) return astc_cuda_refine(d,m,passes,rep,pack_psnr,pack_texels);
+#endif
     return ::bc_refine(d, m, passes, rep, pack_psnr, pack_texels);
 }
 void bc_blocks_from_device(DeviceModel* d, Model& m, double& pack_psnr, size_t& pack_texels)

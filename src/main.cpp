@@ -282,7 +282,7 @@ static void usage()
     printf("  --mip-filter F[,F]  per-texture source-chain filter, one per texture or none (default default)\n");
     printf("                    default (the iterated 2x2 box), box, mitchell, catmullrom\n");
     printf("  --c0 N            level-0 channels, 1..4 (full resolution, the selector)   (default 2)\n");
-    printf("  --l0 astc         CPU ASTC LDR latent0; --astc-block 4|6|8 (default 6)\n");
+    printf("  --l0 astc         ASTC LDR latent0; --astc-block 4|6|8 (default 6)\n");
     printf("  --l0 bc8|palette  bc8 solves level 0 as a continuous 8-bit plane, BC4 / BC5- (default bc8)\n");
     printf("                    encodes it and refines the pack block by block against the\n");
     printf("                    decoder's own error; palette is the 1-4 bit index instead\n");
@@ -1308,13 +1308,12 @@ static bool validate_options(Options& o)
         fprintf(stderr, "ERROR: configure NNTC_ASTC_SOURCE to enable ASTC\n");
         return false;
 #endif
-        if ((o.backend != "auto" && o.backend != "cpu") ||
+        if (o.backend == "check" ||
             (o.astc_block != 4 && o.astc_block != 6 && o.astc_block != 8))
         {
-            fprintf(stderr, "ERROR: ASTC requires CPU and a 4, 6 or 8 texel block side\n");
+            fprintf(stderr, "ERROR: ASTC supports auto, cpu or cuda and a 4, 6 or 8 texel block side\n");
             return false;
         }
-        o.backend = "cpu";
     }
     if (o.l0 != "palette" && o.l0 != "astc" && o.l0 != "bc8")
     {
