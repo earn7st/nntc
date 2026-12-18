@@ -17,9 +17,11 @@ struct AstcColorTables
 };
 
 void astc_host_seed(Model& m, int level);
-void astc_host_unpack(const Model& m, int level, std::vector<AstcSearchBlock>& blocks, std::vector<uint8_t>* decoded);
-void astc_host_pack(Model& m, int level, const std::vector<AstcSearchBlock>& blocks);
+void astc_host_unpack(const Model& m, int level, std::vector<AstcSearchBlock>& blocks, std::vector<uint8_t>* decoded, bool level1 = false);
+void astc_host_pack(Model& m, int level, const std::vector<AstcSearchBlock>& blocks, bool level1 = false);
 void astc_host_tables(AstcColorTables& tables);
 
+double assemble_level1_for_refine(DeviceModel*, const Model&, int);
+double astc_cuda_refine_level1(DeviceModel*, Model&, int k, int passes, const std::vector<double>& sites);
 double astc_cuda_prepare(DeviceModel*, Model&, int, bool, double&, size_t&);
 double astc_cuda_refine(DeviceModel*, Model&, int, std::vector<BcRefineReport>&, double&, size_t&);

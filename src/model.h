@@ -75,6 +75,8 @@ struct Model
     // so the .dds holds blocks that were chosen, not a compressed copy of the continuous plane. palette0 is empty in
     // that mode and lo0 / hi0 carry the grid instead.
     int astc_block = 0;
+    int astc_block1 = 0;
+    std::vector<std::vector<uint8_t>> astc_blocks1;
     std::vector<std::vector<uint8_t>> astc_blocks;
     bool l0_bc8 = false;
     // --init0 residual: level 0 is seeded one channel at a time from the principal direction of the residual, which

@@ -42,10 +42,15 @@ struct Codec
             rgba[t * 4 + 3] = 255;
             std::copy_n(&m.k0[level][t * m.c0], m.c0, &rgba[t * 4]);
         }
+        compress_rgba(p.w0, p.h0, rgba, blocks);
+    }
+
+    void compress_rgba(int width, int height, std::vector<uint8_t>& rgba, std::vector<uint8_t>& blocks)
+    {
         void* slice = rgba.data();
-        astcenc_image image{unsigned(p.w0), unsigned(p.h0), 1, ASTCENC_TYPE_U8, &slice};
+        astcenc_image image{unsigned(width), unsigned(height), 1, ASTCENC_TYPE_U8, &slice};
         astcenc_swizzle swizzle{ASTCENC_SWZ_R, ASTCENC_SWZ_G, ASTCENC_SWZ_B, ASTCENC_SWZ_A};
-        blocks.resize(size_t((p.w0 + side - 1) / side) * ((p.h0 + side - 1) / side) * 16);
+        blocks.resize(size_t((width + side - 1) / side) * ((height + side - 1) / side) * 16);
         std::vector<astcenc_error> errors(workers);
         std::vector<std::thread> pool;
         auto compress = [&](unsigned id) {

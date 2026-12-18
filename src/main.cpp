@@ -45,6 +45,9 @@
 #include "model.h"
 #include "nntc_json.h"
 #include "options.h"
+#if defined(NNTC_ASTC) && defined(NNTC_CUDA)
+#include "astc_pipeline.h"
+#endif
 
 static const float LUMA_R = 0.299f, LUMA_G = 0.587f, LUMA_B = 0.114f;
 
@@ -282,6 +285,13 @@ static void usage()
     printf("  --mip-filter F[,F]  per-texture source-chain filter, one per texture or none (default default)\n");
     printf("                    default (the iterated 2x2 box), box, mitchell, catmullrom\n");
     printf("  --c0 N            level-0 channels, 1..4 (full resolution, the selector)   (default 2)\n");
+    printf("  --astc-refine legacy|baseline|a|b|c dual ASTC requires CUDA C4/4, bits1=8\n");
+    printf("  --astc-b-iters N    L0/decoder alternations in B (default 1)\n");
+    printf("  --astc-c-iters N    joint L1/L0/decoder iterations after B (default 2)\n");
+    printf("  --astc-compare-b3   measure B3 separately from B1 before C (requires report)\n");
+    printf("  --astc-refine-rounds N   block sweeps per optimized plane (default 2)\n");
+    printf("  --astc-block1 4|6|8   latent1 side (defaults to --astc-block)\n");
+    printf("  --astc-report FILE  write staged PSNR JSON for ASTC CUDA C4/4\n");
     printf("  --l0 astc         ASTC LDR latent0; --astc-block 4|6|8 (default 6)\n");
     printf("  --l0 bc8|palette  bc8 solves level 0 as a continuous 8-bit plane, BC4 / BC5- (default bc8)\n");
     printf("                    encodes it and refines the pack block by block against the\n");
@@ -548,6 +558,38 @@ static bool parse_options(int argc, char** argv, Options& o)
             if (!need_value(i + 1, argc, "--l0"))
                 return false;
             o.l0 = argv[++i];
+        }
+        else if (a == "--astc-refine" || a == "--astc-report")
+        {
+            if (++i >= argc || !*argv[i]) return false;
+            (a == "--astc-refine" ? o.astc_refine : o.astc_report) = argv[i];
+        }
+        else if (a == "--astc-compare-b3")
+            o.astc_compare_b3 = true;
+        else if (a == "--astc-c-iters")
+        {
+            if (!value_int(i, argc, argv, a.c_str(), o.astc_c_iters)) return false;
+            o.astc_c_flags = true;
+        }
+        else if (a == "--astc-b-iters" || a == "--astc-refine-rounds")
+        {
+            int& n = a == "--astc-b-iters" ? o.astc_b_iters : o.astc_refine_rounds;
+            if (!value_int(i, argc, argv, a.c_str(), n)) return false;
+            if (n <= 0)
+            {
+                fprintf(stderr, "ERROR: %s must be positive\n", a.c_str());
+                return false;
+            }
+            o.astc_b_flags = true;
+        }
+        else if (a == "--astc-block1")
+        {
+            if (!value_int(i, argc, argv, "--astc-block1", o.astc_block1)) return false;
+            if (o.astc_block1 != 4 && o.astc_block1 != 6 && o.astc_block1 != 8)
+            {
+                fprintf(stderr, "ERROR: --astc-block1 expects 4, 6 or 8\n");
+                return false;
+            }
         }
         else if (a == "--astc-block")
         {
@@ -1301,6 +1343,29 @@ static bool validate_options(Options& o)
     {
         fprintf(stderr, "ERROR: --bc0 %d must be 0 or 1\n", o.bc0);
         return false;
+    }
+    if ((o.astc_c_flags || o.astc_compare_b3) &&
+        (o.astc_refine != "c" || o.astc_c_iters <= 0 ||
+         (o.astc_compare_b3 && (o.astc_b_iters != 1 || o.astc_report.empty()))))
+    {
+        fprintf(stderr, "ERROR: use --astc-refine c and positive --astc-c-iters; comparison requires B1 and --astc-report\n");
+        return false;
+    }
+    if (o.astc_b_flags && o.astc_refine != "b" && o.astc_refine != "c")
+    {
+        fprintf(stderr, "ERROR: B iteration settings require --astc-refine b or c\n");
+        return false;
+    }
+    if (o.astc_refine != "legacy" || !o.astc_report.empty() || o.astc_block1)
+    {
+        if ((o.astc_refine != "legacy" && o.astc_refine != "baseline" && o.astc_refine != "a" && o.astc_refine != "b" && o.astc_refine != "c") ||
+            o.l0 != "astc" || o.backend != "cuda" || o.c0 != 4 || o.c1 != 4 || o.bits1 != 8 ||
+            !o.bc0 || o.bc0_both || (o.astc_refine == "legacy" && o.astc_block1))
+        {
+            fprintf(stderr, "ERROR: --astc-refine legacy|baseline|a|b|c with --l0 astc --backend cuda "
+                            "--c0 4 --c1 4 --bits1 8 --bc0 1; --astc-block1 requires baseline or a\n");
+            return false;
+        }
     }
     if (o.l0 == "astc")
     {
@@ -2721,6 +2786,18 @@ static int encode(int argc, char** argv)
     for (size_t i = 0; i < m.planes.size(); i++)
         be::level1_download_indices(d, m, (int)i, m.k1[i]);
 
+#if defined(NNTC_ASTC) && defined(NNTC_CUDA)
+    if (o.astc_refine != "legacy" || !o.astc_report.empty())
+    {
+        try { run_astc_pipeline(d, m, o, chain, mip_site, t_start); }
+        catch (const std::exception& error)
+        {
+            fprintf(stderr, "ERROR: ASTC pipeline: %s\n", error.what());
+            be::device_destroy(d);
+            return 1;
+        }
+    }
+#endif
     // The plane as the device holds it must be exactly the grid value of every index about to be written.
     std::vector<std::vector<float>> v1_final(m.planes.size());
     for (size_t i = 0; i < m.planes.size(); i++)
@@ -2929,6 +3006,18 @@ static int encode(int argc, char** argv)
         be::device_destroy(d);
         return 1;
     }
+#if defined(NNTC_ASTC) && defined(NNTC_CUDA)
+    if (m.astc_block1 && !o.astc_report.empty())
+    {
+        try { verify_astc_export(m, o); }
+        catch (const std::exception& error)
+        {
+            fprintf(stderr, "ERROR: ASTC readback: %s\n", error.what());
+            be::device_destroy(d);
+            return 1;
+        }
+    }
+#endif
     if (o.png && !write_level_pngs(m, recon, chain, o.prefix))
         printf("WARNING: the recon / source PNGs are incomplete (see above); the asset was written\n");
     // --bc0 both: the same solve written a second time with an uncompressed level 0, so that the block-compressed path
@@ -3027,7 +3116,7 @@ static int encode(int argc, char** argv)
         for (size_t i = 0; i < m.planes.size(); i++)
             printf(" M%zu %.6e -> %.6e", i, after.e_plane[i], shipped.e_plane[i]);
         printf("   (each on its own plane, without its mip weight; every plane is solved every round)\n");
-        printf("  E shipped    %.9e  (the same objective on the values the .dds holds, level 1 snapped to its grid)\n",
+        printf("  E shipped    %.9e  (the same objective on the values the asset holds, level 1 snapped to its grid)\n",
                shipped.e);
         if (frozen_round == 1)
         {
@@ -3274,10 +3363,10 @@ static int encode(int argc, char** argv)
             double base_bytes = 0.0, all_bytes = 0.0, base_l0_bytes = 0.0;
             for (size_t i = 0; i < m.planes.size(); i++) {
                 const PlaneSize& p = m.planes[i];
-                const double b0 = l0_block_bytes
+                const double b0 = m.astc_block ? double(m.astc_blocks[i].size()) : l0_block_bytes
                                       ? (double)((p.w0 + 3) / 4) * ((p.h0 + 3) / 4) * l0_block_bytes
                                       : l0_bpt * p.w0 * p.h0;
-                const double b = b0 + l1_bpt * p.w1 * p.h1;
+                const double b = b0 + (m.astc_block1 ? double(m.astc_blocks1[i].size()) : l1_bpt * p.w1 * p.h1);
                 if (i == 0) { base_bytes = b; base_l0_bytes = b0; }
                 all_bytes += b;
             }

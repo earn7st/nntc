@@ -1434,18 +1434,28 @@ double sweep_level0_cont_all(DeviceModel* d, const Model& m, int k, double ridge
 // The ridge is ZERO. It exists to bound a direction the data does not, in an iteration that would otherwise wander
 // along it; the refinement takes only exact minimisations of the objective's own quadratic and accepts them only when
 // that quadratic falls, so a proximal term would bias the acceptance against a move the objective wants.
-double assemble_level0_for_refine(DeviceModel* d, const Model& m, int k)
+static double assemble_for_astc_or_bc(DeviceModel* d, const Model& m, int k, bool level0)
 {
     device_block_begin(d);
-    assemble_all(d, m, k, 0.0, true);
+    assemble_all(d, m, k, 0.0, level0);
     for (DevPlane& p : d->planes)
     {
-        const PlaneWork w = plane_work(d, m, p, true);
+        const PlaneWork w = plane_work(d, m, p, level0);
         const size_t n = w.values();
         CUDA_CHECK(cudaMemcpyAsync(w.prev, w.v, n * sizeof(float), cudaMemcpyDeviceToDevice, p.stream));
         CUDA_CHECK(cudaMemsetAsync(w.cg_x, 0, n * sizeof(double), p.stream));
     }
     return device_block_end(d);
+}
+
+double assemble_level0_for_refine(DeviceModel* d, const Model& m, int k)
+{
+    return assemble_for_astc_or_bc(d, m, k, true);
+}
+
+double assemble_level1_for_refine(DeviceModel* d, const Model& m, int k)
+{
+    return assemble_for_astc_or_bc(d, m, k, false);
 }
 
 // The plane's grid indices as the .dds will store them.

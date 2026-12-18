@@ -81,6 +81,12 @@ struct Options
 
     int c0 = 2;                           // --c0 N: level-0 channels, 1..4
     int astc_block = 6;
+    int astc_block1 = 0;
+    int astc_b_iters = 1, astc_refine_rounds = 2;
+    bool astc_b_flags = false;
+    int astc_c_iters = 2;
+    bool astc_c_flags = false, astc_compare_b3 = false;
+    std::string astc_refine = "legacy", astc_report;
     std::string l0 = "bc8";               // --l0 bc8|palette: how level 0 is solved and what its texel means.
                                           //   bc8      the DEFAULT: a CONTINUOUS 8-bit plane on a per-channel lo/hi
                                           //            grid, solved by the same sparse least squares level 1 is solved

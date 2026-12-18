@@ -575,11 +575,12 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
         std::string format_name, files_js, texel_js;
         int dxgi = 0, stored_out = 0;
 
-        const bool astc = compress && m.astc_block;
+        const int astc_side = l == 0 ? (compress ? m.astc_block : 0) : m.astc_block1;
+        const bool astc = astc_side != 0;
         if (astc)
         {
             // KTX1 stores all mip levels of one linear ASTC texture in one file.
-            const int side = m.astc_block;
+            const int side = astc_side;
             const uint32_t internal = side == 4 ? 0x93B0 : side == 6 ? 0x93B4 : 0x93B7;
             const uint8_t magic[] = {0xAB,0x4B,0x54,0x58,0x20,0x31,0x31,0xBB,0x0D,0x0A,0x1A,0x0A};
             std::vector<uint8_t> data(magic, magic + sizeof(magic));
@@ -588,17 +589,17 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
             };
             for (uint32_t field : {0x04030201u, 0u, 1u, 0u, internal, 0x1908u, uint32_t(bw),
                                    uint32_t(bh), 0u, 0u, 1u, uint32_t(nplanes), 0u}) put32(field);
-            for (const auto& blocks : m.astc_blocks)
+            for (const auto& blocks : (l == 0 ? m.astc_blocks : m.astc_blocks1))
             {
                 put32(uint32_t(blocks.size()));
                 data.insert(data.end(), blocks.begin(), blocks.end());
             }
-            const std::string file = prefix + "_lat0.ktx";
+            const std::string file = prefix + (l == 0 ? "_lat0.ktx" : "_lat1.ktx");
             FILE* fp = image_fopen_utf8(file, "wb");
             if (!fp) return false;
             const bool ok = fwrite(data.data(), 1, data.size(), fp) == data.size();
             if (fclose(fp) != 0 || !ok) return false;
-            sizes[0] = data.size();
+            sizes[l] = data.size();
             stored_out = 4;
             format_name = "ASTC_" + std::to_string(side) + "x" + std::to_string(side) + "_UNORM";
             files_js = "\"" + basename_of(file) + "\"";
@@ -741,7 +742,7 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
         js += "      \"dxgi_format\": \"" + format_name + "\", \"dxgi_format_id\": " + std::to_string(dxgi) +
               ", \"channels_used\": " + std::to_string(channels) + ", \"channels_stored\": " +
               std::to_string(stored_out) + ",\n";
-        if (astc) js += "      \"astc_block_size\": " + std::to_string(m.astc_block) + ",\n";
+        if (astc) js += "      \"astc_block_size\": " + std::to_string(astc_side) + ",\n";
         if (compress && !astc)
             js += "      \"bc_palette\": \"standard\",\n";
         js += "      \"bits_per_channel\": [";
@@ -752,8 +753,8 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
         js += "      \"dequantise\": {";
         if (astc)
         {
-            js += " \"kind\": \"range\", \"lo\": " + json_floats(m.lo0.data(), channels) +
-                  ", \"hi\": " + json_floats(m.hi0.data(), channels) + ", \"levels\": 255 }\n";
+            js += " \"kind\": \"range\", \"lo\": " + json_floats(l == 0 ? m.lo0.data() : m.lo1.data(), channels) +
+                  ", \"hi\": " + json_floats(l == 0 ? m.hi0.data() : m.hi1.data(), channels) + ", \"levels\": 255 }\n";
         }
         else if (l == 0 && m.l0_bc8)
         {

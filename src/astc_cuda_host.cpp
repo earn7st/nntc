@@ -44,13 +44,14 @@ void astc_host_tables(AstcColorTables& tables)
     }
 }
 
-void astc_host_unpack(const Model& m, int level, std::vector<AstcSearchBlock>& blocks, std::vector<uint8_t>* decoded)
+void astc_host_unpack(const Model& m, int level, std::vector<AstcSearchBlock>& blocks, std::vector<uint8_t>* decoded, bool level1)
 {
-    auto& codec = cuda_codec(m.astc_block);
-    const auto& bytes = m.astc_blocks[level];
-    int side = m.astc_block;
+    int side = level1 ? m.astc_block1 : m.astc_block;
+    auto& codec = cuda_codec(side);
+    const auto& bytes = (level1 ? m.astc_blocks1 : m.astc_blocks)[level];
     const auto& p = m.planes[level];
-    int bx = (p.w0 + side - 1) / side;
+    const int width = level1 ? p.w1 : p.w0;
+    int bx = (width + side - 1) / side;
     if (!decoded)
         blocks.assign(bytes.size() / 16, {});
     if (decoded)
@@ -100,14 +101,14 @@ void astc_host_unpack(const Model& m, int level, std::vector<AstcSearchBlock>& b
     }
 }
 
-void astc_host_pack(Model& m, int level, const std::vector<AstcSearchBlock>& blocks)
+void astc_host_pack(Model& m, int level, const std::vector<AstcSearchBlock>& blocks, bool level1)
 {
-    auto& layout = *cuda_codec(m.astc_block).layout;
+    auto& layout = *cuda_codec(level1 ? m.astc_block1 : m.astc_block).layout;
     for (size_t b = 0; b < blocks.size(); ++b)
     {
         if (!blocks[b].parts)
             continue;
-        auto* bytes = m.astc_blocks[level].data() + b * 16;
+        auto* bytes = (level1 ? m.astc_blocks1 : m.astc_blocks)[level].data() + b * 16;
         symbolic_compressed_block scb{};
         physical_to_symbolic(layout, bytes, scb);
         memcpy(scb.color_values, blocks[b].ep, sizeof(blocks[b].ep));

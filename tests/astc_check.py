@@ -36,6 +36,68 @@ def encode(executable, directory, side, channels, passes, workers, backend="cpu"
     return float(metrics[2]), float(metrics[3]), chain
 
 
+
+def check_stage_a(exe, root):
+    from astc_refine_benchmark import verify_ktx
+    outputs = {}
+    for mode in ("legacy", "baseline", "a"):
+        folder = root / mode
+        cmd = [exe, str(Path(__file__).with_name("tiny.png").resolve()), "--backend", "cuda",
+               "--c0", "4", "--c1", "4", "--l0", "astc", "--astc-block", "6",
+               "--bc-refine", "2", "--bc-outer", "0", "--astc-refine", mode,
+               "--astc-report", str(folder/"report.json"), "-o", folder.as_posix()+"/", "--quiet"]
+        if mode != "legacy":
+            cmd.extend(["--astc-block1", "4"])
+        subprocess.run(cmd, check=True)
+        meta = json.loads((folder/"tiny_nntc.json").read_text())
+        stages = json.loads((folder/"report.json").read_text())["stages"]
+        assert stages[-1]["stage"] == mode
+        verify_ktx(folder, meta["textures"][0], 6)
+        if mode != "legacy":
+            verify_ktx(folder, meta["textures"][1], 4)
+        outputs[mode] = (folder, meta, stages)
+    legacy, baseline, a = [outputs[k] for k in ("legacy", "baseline", "a")]
+    assert legacy[1]["decoder"] == baseline[1]["decoder"] != a[1]["decoder"]
+    assert baseline[1]["textures"] == a[1]["textures"]
+    for tex in a[1]["textures"]:
+        assert (a[0]/tex["file"]).read_bytes() == (baseline[0]/tex["file"]).read_bytes()
+    assert legacy[2] == a[2][:1] and baseline[2] == a[2][:2]
+    assert a[2][-1]["objective"] <= baseline[2][-1]["objective"] + 1e-10
+    for iters in (1, 3):
+        folder = root / f"b{iters}"
+        bcmd = cmd.copy()
+        bcmd[bcmd.index("--astc-refine")+1] = "b"
+        bcmd[bcmd.index("--astc-report")+1] = str(folder/"report.json")
+        bcmd[bcmd.index("-o")+1] = folder.as_posix()+"/"
+        subprocess.run(bcmd + ["--astc-b-iters", str(iters), "--astc-refine-rounds", "2"], check=True)
+        stages = json.loads((folder/"report.json").read_text())["stages"]
+        assert stages[:3] == a[2] and stages[-1]["stage"] == "b"
+        assert all(y["objective"] <= x["objective"] for x, y in zip(stages[2:], stages[3:]))
+        assert stages[-1]["objective"] < a[2][-1]["objective"]
+        assert (folder/"tiny_lat1.ktx").read_bytes() == (a[0]/"tiny_lat1.ktx").read_bytes()
+        assert (folder/"tiny_lat0.ktx").read_bytes() != (a[0]/"tiny_lat0.ktx").read_bytes()
+    # Independent runs establish that the B3 control did not change the C seed.
+    for compare in (False, True):
+        out = root / ("compare" if compare else "joint")
+        ccmd = bcmd.copy()
+        ccmd[ccmd.index("--astc-refine")+1] = "c"
+        ccmd[ccmd.index("--astc-report")+1] = str(out/"report.json")
+        ccmd[ccmd.index("-o")+1] = out.as_posix()+"/"
+        subprocess.run(ccmd + (["--astc-compare-b3"] if compare else []), check=True)
+        metrics = json.loads((out/"report.json").read_text())["stages"]
+        assert metrics[-1]["stage"] == "c"
+        assert metrics[-1]["objective"] < metrics[3]["objective"]
+        assert (out/"tiny_lat1.ktx").read_bytes() != (a[0]/"tiny_lat1.ktx").read_bytes()
+        if compare:
+            assert metrics[4]["stage"] == "b3"
+            for key in ("centre", "sampled", "objective", "texture_psnr_by_mip"):
+                assert metrics[4][key] == stages[-1][key]
+            for file in ("tiny_lat0.ktx", "tiny_lat1.ktx", "tiny_nntc.json"):
+                assert (out/file).read_bytes() == (root/"joint"/file).read_bytes()
+    print("Stage C: B3 cross-check, independent C payloads and L1 updates passed")
+    print("Stage B: frozen L1, updated L0, one and three iterations passed")
+    print("Stage A: independent modes, mixed block sizes and frozen ASTC bytes passed")
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("encoder", type=Path)
@@ -43,6 +105,8 @@ def main():
     args = parser.parse_args()
     exe = str(args.encoder.resolve())
     with tempfile.TemporaryDirectory() as temp:
+        if args.cuda:
+            check_stage_a(exe, Path(temp))
         for side, channels in [(4, 1), (6, 2), (6, 3), (8, 4)]:
             directory = Path(temp) / f"b{side}c{channels}"
             initial, unchanged, seed = encode(exe, directory, side, channels, 0, 1)

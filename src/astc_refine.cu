@@ -365,9 +365,12 @@ double astc_cuda_prepare(DeviceModel* d, Model& m, int k, bool seed, double& psn
     return elapsed(start);
 }
 
-double astc_cuda_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefineReport>& rep, double& psnr,
-                        size_t& count)
+static double search_astc(DeviceModel* d, Model& m, int passes, std::vector<BcRefineReport>& rep,
+                          const std::vector<double>* l1_sites, double& predicted)
 {
+    const bool level1 = l1_sites != nullptr;
+    double denom = 0.0;
+    predicted = 0.0;
     rep.clear();
     if (!passes)
         return 0;
@@ -379,10 +382,12 @@ double astc_cuda_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefi
     for (size_t l = 0; l < m.planes.size(); ++l)
     {
         auto& p = d->planes[l];
-        int side = m.astc_block;
-        int bx = (p.w0 + side - 1) / side, by = (p.h0 + side - 1) / side;
+        const PlaneWork view = plane_work(d, m, p, !level1);
+        int side = level1 ? m.astc_block1 : m.astc_block;
+        int bx = (view.w + side - 1) / side, by = (view.h + side - 1) / side;
+        if (level1) denom += (*l1_sites)[l] * double(p.w0) * p.h0;
         std::vector<AstcSearchBlock> blocks;
-        astc_host_unpack(m, int(l), blocks, nullptr);
+        astc_host_unpack(m, int(l), blocks, nullptr, level1);
         size_t size = blocks.size() * sizeof(AstcSearchBlock);
         AstcSearchBlock* device;
         CUDA_CHECK(cudaMalloc(&device, size));
@@ -397,9 +402,9 @@ double astc_cuda_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefi
                 if (!grid.x || !grid.y)
                     continue;
 #define LAUNCH(C)                                                                                                      \
-    refine_blocks<C><<<grid, 64, 0, p.stream>>>(device, side, p.w0, p.h0, colour, p.stencil0, p.grad0, p.q0_prev,      \
-                                                d->lo0, d->hi0, p.cg0_x, p.v0, p.k0, p.bc_stats)
-                switch (m.c0)
+    refine_blocks<C><<<grid, 64, 0, p.stream>>>(device, side, view.w, view.h, colour, view.stencil, view.grad, view.prev,      \
+                                                view.lo, view.hi, view.cg_x, view.v, view.k, p.bc_stats)
+                switch (view.c)
                 {
                 case 1:
                     LAUNCH(1);
@@ -425,11 +430,33 @@ double astc_cuda_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefi
             rep[pass].improved += static_cast<long long>(stats[1]);
             rep[pass].ms += elapsed(tick);
             rep[pass].delta_e += stats[0];
+            if (level1) predicted += (*l1_sites)[l] * stats[0];
         }
         CUDA_CHECK(cudaMemcpy(blocks.data(), device, size, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaFree(device));
-        astc_host_pack(m, int(l), blocks);
+        astc_host_pack(m, int(l), blocks, level1);
     }
+    if (level1 && denom > 0) predicted /= denom;
+    return elapsed(start);
+}
+
+double astc_cuda_refine_level1(DeviceModel* d, Model& m, int k, int passes, const std::vector<double>& sites)
+{
+    assemble_level1_for_refine(d, m, k);
+    std::vector<BcRefineReport> rep;
+    double predicted;
+    search_astc(d, m, passes, rep, &sites, predicted);
+    double sum = 0;
+    for (float weight : m.cw) sum += weight;
+    return predicted / ((1 + k) * sum);
+}
+
+double astc_cuda_refine(DeviceModel* d, Model& m, int passes, std::vector<BcRefineReport>& rep, double& psnr,
+                        size_t& count)
+{
+    auto start = Clock::now();
+    double unused;
+    search_astc(d, m, passes, rep, nullptr, unused);
     pack_quality(d, m, psnr, count);
     return elapsed(start);
 }
