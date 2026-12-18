@@ -546,13 +546,14 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
                 {
                     const int bits = l == 0 ? m.bits0[c] : m.bits1;
                     const int index = (int)k[t * channels + c];
-                    // The zero-change assertion: the byte carries the index, and the index dequantised and quantised
-                    // again by the grid this same JSON publishes must come back as itself. A level-1 index that fails
-                    // it would decode to a value the solver never chose - a re-encode of the asset would move - and the
-                    // encoder refuses to write the file rather than ship it.
+                    // DDS stores grid indices. ASTC stores physical blocks and can decode
+                    // to noncanonical indices on near-constant FP32 grids. Require an exact
+                    // float round trip for those aliases without changing the payload.
                     if (l == 1)
                     {
-                        if (level1_quantise(m, c, level1_dequantise(m, c, index)) != index)
+                        const float decoded = level1_dequantise(m, c, index);
+                        const int canonical = level1_quantise(m, c, decoded);
+                        if (canonical != index && (!m.astc_block1 || level1_dequantise(m, c, canonical) != decoded))
                         {
                             fprintf(stderr, "ERROR: level-1 index %d of channel %d does not re-quantise to itself on "
                                             "the grid [%g, %g]\n",
@@ -842,7 +843,9 @@ bool write_asset(const Model& m, const std::string& prefix, const std::string& j
            display_path(jname).c_str());
     // The grid line is progress - a check that ran and passed - and not part of the report, so --quiet drops it as it
     // drops every other running line.
-    if (!quiet)
+    if (!quiet && m.astc_block1)
+        printf("level 1 ASTC: %zu decoded values round-trip exactly under the published lo/hi\n", requantised);
+    else if (!quiet)
         printf("level 1 grid: %zu stored indices, every one re-quantises to itself under the published lo/hi\n", requantised);
     return true;
 }
